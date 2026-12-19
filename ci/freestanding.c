@@ -3,7 +3,7 @@
 #include "../mymalloc/start.c"
 #undef _start
 #undef main
-static void *slots[8192];
+static void *slots[16384];
 static _Noreturn void finish(int code) {
     __asm__ volatile("syscall" : : "a"(60L), "D"((long)code) : "rcx", "r11", "memory");
     __builtin_unreachable();
@@ -11,13 +11,13 @@ static _Noreturn void finish(int code) {
 #define CHECK(x) do { if (!(x)) finish(__LINE__); } while (0)
 static size_t exhaust(size_t bytes) {
     size_t count=0;
-    while(count<8192) {
+    while(count<sizeof slots/sizeof slots[0]) {
         unsigned char *p=mymalloc(bytes);
         if(!p)break;
         CHECK(!((uintptr_t)p&7));slots[count++]=p;
         for(size_t j=0;j<bytes;++j)p[j]=(unsigned char)(count%251);
     }
-    CHECK(count>0 && count<8192);
+    CHECK(count>0 && count<sizeof slots/sizeof slots[0]);
     CHECK(!mymalloc(bytes));
     for(size_t i=0;i<count;++i) {
         unsigned char *p=slots[i];
