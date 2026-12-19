@@ -31,6 +31,15 @@ for mode in normal sanitized; do
  "./evidence/stress-$mode" | tee "evidence/stress-$mode.output"
 done
 
+for mode in normal sanitized; do
+ flags='-O2'
+ if [ "$mode" = sanitized ]; then flags='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer'; fi
+ gcc -std=c11 $flags -Wall -Wextra -Werror -Imymalloc mymalloc/mymalloc.c ci/space.c -pthread -o "evidence/space-$mode"
+ for case in dense boundary2048 boundary4096 exact8192 sparse parallel; do
+  timeout 60 "./evidence/space-$mode" "$case" | tee "evidence/space-$mode-$case.output"
+ done
+done
+
 gcc -std=c11 -O2 -Wall -Wextra -Werror -Imymalloc mymalloc/mymalloc.c ci/benchmark.c -pthread -o evidence/benchmark
 for config in '1 16 1 10000' '8 16 1 10000' '1 64 256 200' '8 64 256 200' '1 2048 1 10000' '8 8192 1 2000'; do
  read -r threads bytes batch iterations <<< "$config"
@@ -42,6 +51,10 @@ done
 # Fixed source baseline, compiled and measured beside current code on this runner.
 git show c75b7c9caea04bd0f51782b16f04d48842cd0695:mymalloc/mymalloc.c > evidence/baseline.c
 printf '\nvoid mymalloc_trim(void) {}\n' >> evidence/baseline.c
+gcc -std=c11 -O2 -Wall -Wextra -Werror -DSPACE_BASELINE -Imymalloc evidence/baseline.c ci/space.c -pthread -o evidence/space-baseline
+for case in dense boundary2048 boundary4096 exact8192 sparse parallel; do
+ timeout 60 ./evidence/space-baseline "$case" | tee "evidence/space-baseline-$case.output"
+done
 gcc -std=c11 -O2 -Wall -Wextra -Werror -Imymalloc evidence/baseline.c ci/benchmark.c -pthread -o evidence/benchmark-baseline
 for repeat in 1 2 3; do
  for config in '1 16 1 10000' '8 16 1 10000' '8 64 256 200'; do
