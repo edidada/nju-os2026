@@ -6,6 +6,7 @@
 #define LARGE CLASSES
 #define HASH_BUCKETS 4096u
 #define HASH_SHARDS 64u
+#define STATIC_DESCRIPTORS 4096u
 #define EMERGENCY_DESCRIPTORS 32u
 /* Page descriptors live in dedicated metadata pages; data pages carry only
  * user objects, so a 2048-byte class packs two objects per page and a
@@ -34,6 +35,9 @@ static spinlock_t meta_lock;
 static struct meta_page *meta_pages;
 static struct page *meta_free;
 static unsigned meta_active;
+static struct page static_pages[STATIC_DESCRIPTORS];
+static struct page *static_free;
+static int static_ready;
 static struct page emergency_pages[EMERGENCY_DESCRIPTORS];
 static unsigned char emergency_used[EMERGENCY_DESCRIPTORS];
 static uint32_t hash_index(const void *base) {
@@ -64,6 +68,19 @@ static void unlink_locked(struct page *p, uint32_t index) {
 }
 static struct page *meta_alloc(void) {
     spin_lock(&meta_lock);
+    if (!static_ready) {
+        for (size_t i = 0; i + 1 < STATIC_DESCRIPTORS; ++i)
+            static_pages[i].hash_next = &static_pages[i + 1];
+        static_pages[STATIC_DESCRIPTORS - 1].hash_next = 0;
+        static_free = &static_pages[0];
+        static_ready = 1;
+    }
+    if (static_free) {
+        struct page *p = static_free;
+        static_free = p->hash_next;
+        spin_unlock(&meta_lock);
+        return p;
+    }
     if (meta_free) {
         struct page *p = meta_free;
         meta_free = p->hash_next;
@@ -93,6 +110,11 @@ static int is_emergency(const struct page *p) {
     return address >= (uintptr_t)&emergency_pages[0] &&
            address < (uintptr_t)&emergency_pages[EMERGENCY_DESCRIPTORS];
 }
+static int is_static(const struct page *p) {
+    uintptr_t address = (uintptr_t)p;
+    return address >= (uintptr_t)&static_pages[0] &&
+           address < (uintptr_t)&static_pages[STATIC_DESCRIPTORS];
+}
 static struct page *emergency_alloc(void) {
     spin_lock(&meta_lock);
     for (unsigned i = 0; i < EMERGENCY_DESCRIPTORS; ++i) {
@@ -114,6 +136,12 @@ static void meta_release(struct page *p) {
     }
     struct meta_page *list = 0;
     spin_lock(&meta_lock);
+    if (is_static(p)) {
+        p->hash_next = static_free;
+        static_free = p;
+        spin_unlock(&meta_lock);
+        return;
+    }
     p->hash_next = meta_free;
     meta_free = p;
     if (!--meta_active) {
