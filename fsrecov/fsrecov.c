@@ -228,7 +228,74 @@ static double boundary_cost(const unsigned char *prefix, size_t used,
     return count ? (double)sum / count : 0.0;
 }
 
-static int recover_image(const Disk *disk, const Image *image, uint32_t *owners, uint32_t *chain, uint32_t *visited, uint32_t stamp) {
+static int owner_blocks(uint32_t owner, uint32_t stamp, const unsigned char *processed, size_t count) {
+    if (!owner || owner == stamp) return 0;
+    if (owner == UINT32_MAX || owner > count) return 1;
+    // Unprocessed initial claims are only provisional hints. Processed files'
+    // actual chains and directory clusters remain protected.
+    return processed[owner - 1] != 0;
+}
+
+static double local_sqrt(double x) {
+    if (!(x > 0.0)) return 0.0;
+    double guess = x > 1.0 ? x : 1.0;
+    for (int i = 0; i < 80; i++) {
+        double next = 0.5 * (guess + x / guess);
+        if (next == guess) break;
+        guess = next;
+    }
+    return guess;
+}
+
+static double pearson(size_t n, double sx, double sy, double sxx, double syy, double sxy) {
+    double vx = (double)n * sxx - sx * sx;
+    double vy = (double)n * syy - sy * sy;
+    if (!(vx > 0.0) || !(vy > 0.0)) return 0.0;
+    return ((double)n * sxy - sx * sy) / local_sqrt(vx * vy);
+}
+
+// Correlation of horizontal gradients in the candidate's first sampled row
+// with the same gradients one scanline above. Absolute pixel error alone can
+// prefer a smooth unrelated cluster at a sharp horizontal edge; matching
+// texture/edge orientation across the seam is a second, independent signal.
+static void seam_grad_corr_pair(const unsigned char *prefix, size_t used,
+                                size_t available, size_t row, size_t pixels,
+                                size_t pixel_start, const unsigned char *one,
+                                const unsigned char *two, double *corr_one,
+                                double *corr_two, int *usable) {
+    *corr_one = 0.0;
+    *corr_two = 0.0;
+    *usable = 0;
+    size_t span = available < row ? available : row;
+    if (span <= 3 || used < row) return;
+    size_t n = 0;
+    double sx1 = 0, sx2 = 0, sy = 0, sxx1 = 0, sxx2 = 0, syy = 0, sxy1 = 0, sxy2 = 0;
+    for (size_t j = 0; j < span; j++) {
+        size_t position = used + j;
+        if (position < pixel_start + row || position < row) continue;
+        if (((position - pixel_start) % row) >= pixels) continue;
+        if (position - row >= used) continue;
+        if (j + 3 >= available || j + 3 >= row) continue;
+        size_t next_position = position + 3;
+        if (((next_position - pixel_start) % row) >= pixels) continue;
+        size_t above = position - row;
+        int gy = (int)prefix[above + 3] - (int)prefix[above];
+        int gx1 = (int)one[j + 3] - (int)one[j];
+        int gx2 = (int)two[j + 3] - (int)two[j];
+        double y = gy, x1 = gx1, x2 = gx2;
+        sx1 += x1; sx2 += x2; sy += y;
+        sxx1 += x1 * x1; sxx2 += x2 * x2; syy += y * y;
+        sxy1 += x1 * y; sxy2 += x2 * y;
+        n++;
+    }
+    if (n < 3) return;
+    double vy = (double)n * syy - sy * sy;
+    *usable = vy > 0.0;
+    *corr_one = pearson(n, sx1, sy, sxx1, syy, sxy1);
+    *corr_two = pearson(n, sx2, sy, sxx2, syy, sxy2);
+}
+
+static int recover_image(const Disk *disk, const Image *image, uint32_t *owners, uint32_t *chain, uint32_t *visited, uint32_t stamp, const unsigned char *processed, size_t image_count) {
     size_t count = ((size_t)image->size + disk->cluster_size - 1) / disk->cluster_size;
     if (!count || count > disk->clusters) return 0;
     memset(visited, 0, (size_t)disk->clusters * sizeof(*visited));
@@ -258,7 +325,7 @@ static int recover_image(const Disk *disk, const Image *image, uint32_t *owners,
                 uint32_t preferred = physical;
                 uint32_t scanned = 0;
                 while (scanned < disk->clusters && (visited[preferred - 2] ||
-                       (owners[preferred - 2] && owners[preferred - 2] != stamp))) {
+                       owner_blocks(owners[preferred - 2], stamp, processed, image_count))) {
                     preferred = preferred == disk->clusters + 1 ? 2 : preferred + 1;
                     scanned++;
                 }
@@ -269,15 +336,29 @@ static int recover_image(const Disk *disk, const Image *image, uint32_t *owners,
                                                       available, row, pixels, pixel_start);
                 uint32_t best = preferred;
                 double best_cost = preferred_cost;
-                if (preferred != physical || preferred_cost > 45.0) {
+                if (preferred != physical || preferred_cost > 20.0) {
                     for (uint32_t c = 2; c < disk->clusters + 2; c++) {
-                        if (visited[c - 2] || (owners[c - 2] && owners[c - 2] != stamp)) continue;
+                        if (visited[c - 2] ||
+                            owner_blocks(owners[c - 2], stamp, processed, image_count)) continue;
                         double cost = boundary_cost(preview, used, cluster_bytes(disk, c),
                                                     available, row, pixels, pixel_start);
                         if (cost + 0.5 < best_cost) { best = c; best_cost = cost; }
                     }
                 }
-                cluster = preferred != physical || best_cost < preferred_cost * 0.65 ? best : preferred;
+                uint32_t chosen = preferred;
+                double switch_ratio = preferred != physical ? 0.5 : 0.25;
+                if (best_cost < preferred_cost * switch_ratio) {
+                    chosen = best;
+                    if (preferred == physical) {
+                        double corr_preferred, corr_best;
+                        int usable = 0;
+                        seam_grad_corr_pair(preview, used, available, row, pixels, pixel_start,
+                                            cluster_bytes(disk, preferred), cluster_bytes(disk, best),
+                                            &corr_preferred, &corr_best, &usable);
+                        if (usable && !(corr_best > corr_preferred + 0.1)) chosen = preferred;
+                    }
+                }
+                cluster = chosen;
             }
             chain[i] = cluster;
             visited[cluster - 2] = 1;
@@ -287,8 +368,11 @@ static int recover_image(const Disk *disk, const Image *image, uint32_t *owners,
             used += amount;
         }
         free(preview);
-        for (size_t i = 0; i < count; i++) if (!owners[chain[i] - 2]) owners[chain[i] - 2] = stamp;
     }
+    // Release provisional prefix claims once this image's real chain is known,
+    // then protect the recovered chain for later, more fragmented images.
+    for (uint32_t c = 0; c < disk->clusters; c++) if (owners[c] == stamp) owners[c] = 0;
+    for (size_t i = 0; i < count; i++) owners[chain[i] - 2] = stamp;
 #ifdef FSRECOV_TRACE
     fprintf(stderr, "CHAIN %s", image->name);
     for (size_t i = 0; i < count; i++) fprintf(stderr, " %u", chain[i]);
@@ -401,7 +485,8 @@ int main(int argc, char **argv) {
             if (best == length || (uint64_t)owned_counts[i] * best_need > (uint64_t)owned_counts[best] * need) best = i;
         }
         processed[best] = 1;
-        int recovered = recover_image(&disk, &images[best], owners, chain, visited, (uint32_t)best + 1);
+        int recovered = recover_image(&disk, &images[best], owners, chain, visited,
+                                      (uint32_t)best + 1, processed, length);
         if (recovered < 0) { perror("Recover/checksum"); result = 1; break; }
         fat_count += recovered == 2;
         contiguous_count += recovered == 1;
